@@ -8,6 +8,7 @@ import {
   GitForkRef,
   PullRequestStatus,
   GitVersionType,
+  GitHistoryMode,
   GitVersionDescriptor,
   GitPullRequestQuery,
   GitPullRequestQueryInput,
@@ -19,12 +20,15 @@ import {
   GitPullRequest,
   GitPullRequestCommentThread,
   Comment,
+  ItemContentType,
+  VersionControlChangeType,
   VersionControlRecursionType,
 } from "azure-devops-node-api/interfaces/GitInterfaces.js";
 import { z } from "zod";
 import { getCurrentUserDetails, getUserIdFromEmail } from "./auth.js";
 import { GitRepository } from "azure-devops-node-api/interfaces/TfvcInterfaces.js";
 import { WebApiTagDefinition } from "azure-devops-node-api/interfaces/CoreInterfaces.js";
+import { PolicyEvaluationStatus } from "azure-devops-node-api/interfaces/PolicyInterfaces.js";
 import { extractAdoStreamError, getEnumKeys, streamToString, apiVersion } from "../utils.js";
 import { orgName } from "../index.js";
 import { createExternalContentResponse } from "../shared/content-safety.js";
@@ -36,6 +40,7 @@ const REPO_TOOLS = {
   repo_pull_request_thread: "repo_pull_request_thread",
   repo_branch: "repo_branch",
   repo_file: "repo_file",
+  repo_file_write: "repo_file_write",
   repo_search_commits: "repo_search_commits",
   repo_pull_request_write: "repo_pull_request_write",
   repo_pull_request_thread_write: "repo_pull_request_thread_write",
@@ -63,20 +68,23 @@ function trimPullRequestThread(thread: GitPullRequestCommentThread) {
   };
 }
 
+function trimComment(comment: Comment) {
+  return {
+    id: comment.id,
+    author: {
+      displayName: comment.author?.displayName,
+      uniqueName: comment.author?.uniqueName,
+    },
+    content: comment.content,
+    publishedDate: comment.publishedDate,
+    lastUpdatedDate: comment.lastUpdatedDate,
+    lastContentUpdatedDate: comment.lastContentUpdatedDate,
+    ...(comment.parentCommentId !== undefined ? { parentCommentId: comment.parentCommentId } : {}),
+  };
+}
+
 function trimComments(comments: Comment[] | undefined | null) {
-  return comments
-    ?.filter((comment) => !comment.isDeleted)
-    ?.map((comment) => ({
-      id: comment.id,
-      author: {
-        displayName: comment.author?.displayName,
-        uniqueName: comment.author?.uniqueName,
-      },
-      content: comment.content,
-      publishedDate: comment.publishedDate,
-      lastUpdatedDate: comment.lastUpdatedDate,
-      lastContentUpdatedDate: comment.lastContentUpdatedDate,
-    }));
+  return comments?.filter((comment) => !comment.isDeleted)?.map(trimComment);
 }
 
 function pullRequestStatusStringToInt(status: string): number {
@@ -176,7 +184,7 @@ function buildVersionDescriptor(version?: string, versionType?: string): GitVers
 
 function configureRepoTools(server: McpServer, tokenProvider: () => Promise<string>, connectionProvider: () => Promise<WebApi>, userAgentProvider: () => string) {
   // --- repo_repository -------------------------------------------------------
-  server.tool(
+  const repoRepositoryTool = server.tool(
     REPO_TOOLS.repo_repository,
     "Retrieve repository data for an organization or project. Use the action parameter to specify the operation.",
     {
@@ -232,25 +240,32 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       }
     }
   );
+  repoRepositoryTool.update({ title: "Get repositories" });
 
   // --- repo_pull_request -----------------------------------------------------
-  server.tool(
+  const repoPullRequestTool = server.tool(
     REPO_TOOLS.repo_pull_request,
     "Retrieve pull request data for a specific repository or project, or retrieve one pull request by ID. For the authenticated user's active pull requests across the entire organization, use repo_pull_request_org.",
     {
       action: z
-        .enum(["get", "list", "list_by_commits"])
+        .enum(["get", "list", "list_by_commits", "list_policy_evaluations"])
         .describe(
-          "The action to perform. Options: get (get a pull request by ID), list (list pull requests in a repository or project), list_by_commits (find pull requests that contain specific commit IDs)."
+          "The action to perform. Options: get (get a pull request by ID), list (list pull requests in a repository or project), list_by_commits (find pull requests that contain specific commit IDs), list_policy_evaluations (list branch policy evaluations for a pull request)."
         ),
       repositoryId: z.string().optional().describe("The ID or name of the repository. Required for get. Optional for list. When using a name instead of a GUID, project must also be provided."),
-      pullRequestId: z.coerce.number().min(1).optional().describe("The ID of the pull request. Required for get."),
-      project: z.string().optional().describe("Project ID or project name. Required for list_by_commits. Optional for get and list."),
+      pullRequestId: z.coerce.number().min(1).optional().describe("The ID of the pull request. Required for get and list_policy_evaluations."),
+      project: z.string().optional().describe("Project ID or name. Required for list_by_commits and when repositoryId is a name. Optional when repositoryId is a GUID."),
       includeWorkItemRefs: z.boolean().optional().default(false).describe("Whether to include work item references. Used for get."),
       includeLabels: z.boolean().optional().default(false).describe("Whether to include labels. Used for get."),
-      includeChangedFiles: z.boolean().optional().default(false).describe("Whether to include the list of changed files. Used for get."),
-      top: z.coerce.number().default(100).describe("The maximum number of pull requests to return. Used for list. Defaults to 100."),
-      skip: z.coerce.number().default(0).describe("The number of pull requests to skip. Used for list. Defaults to 0."),
+      includeChangedFiles: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe(
+          "Whether to include the list of changed files, compared against the common commit (iteration 0). When changedFilesSummary returns a nextSkip greater than 0, pass nextSkip and nextTop back as skip and top for the next page. Used for get."
+        ),
+      top: z.coerce.number().default(100).describe("The maximum number of pull requests to return (list), or of changed files to return (get with includeChangedFiles). Defaults to 100."),
+      skip: z.coerce.number().default(0).describe("The number of pull requests to skip (list), or of changed files to skip (get with includeChangedFiles). Defaults to 0."),
       created_by_me: z.boolean().default(false).describe("Filter pull requests created by the current user. Used for list."),
       created_by_user: z.string().optional().describe("Filter pull requests created by a specific user email. Used for list."),
       i_am_reviewer: z.boolean().default(false).describe("Filter pull requests where the current user is a reviewer. Used for list."),
@@ -268,6 +283,9 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
         .optional()
         .default(GitPullRequestQueryType[GitPullRequestQueryType.LastMergeCommit])
         .describe("Type of commit query. Used for list_by_commits."),
+      includeNotApplicable: z.boolean().optional().default(false).describe("Whether to include policy evaluations that do not apply. Used for list_policy_evaluations."),
+      policyTop: z.coerce.number().optional().describe("Maximum number of policy evaluations to return."),
+      policySkip: z.coerce.number().optional().describe("Number of policy evaluations to skip."),
     },
     async ({
       action,
@@ -289,15 +307,53 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       repository,
       commits,
       queryType,
+      includeNotApplicable,
+      policyTop,
+      policySkip,
     }) => {
       try {
-        const connection = await connectionProvider();
-        const gitApi = await connection.getGitApi();
+        if (action === "list_policy_evaluations") {
+          if (!project) return { content: [{ type: "text", text: "project is required for list_policy_evaluations" }], isError: true };
+          if (!pullRequestId) return { content: [{ type: "text", text: "pullRequestId is required for list_policy_evaluations" }], isError: true };
+
+          const connection = await connectionProvider();
+          const gitApi = await connection.getGitApi();
+          const pullRequest = await gitApi.getPullRequestById(pullRequestId, project);
+          const projectId = pullRequest.repository?.project?.id;
+          if (!projectId) return { content: [{ type: "text", text: `Could not determine project ID for pull request ${pullRequestId}.` }], isError: true };
+
+          const policyApi = await connection.getPolicyApi();
+          const evaluations = await policyApi.getPolicyEvaluations(project, `vstfs:///CodeReview/CodeReviewId/${projectId}/${pullRequestId}`, includeNotApplicable, policyTop, policySkip);
+
+          const result = evaluations.map((evaluation) => ({
+            evaluationId: evaluation.evaluationId,
+            status: typeof evaluation.status === "number" ? (PolicyEvaluationStatus[evaluation.status] ?? "Unknown") : "Unknown",
+            configuration: evaluation.configuration
+              ? {
+                  id: evaluation.configuration.id,
+                  isBlocking: evaluation.configuration.isBlocking,
+                  isEnabled: evaluation.configuration.isEnabled,
+                  type: evaluation.configuration.type?.displayName,
+                }
+              : undefined,
+            context: evaluation.context,
+          }));
+
+          return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+        }
 
         if (action === "get") {
           if (!repositoryId) return { content: [{ type: "text", text: "repositoryId is required for get" }], isError: true };
           if (!pullRequestId) return { content: [{ type: "text", text: "pullRequestId is required for get" }], isError: true };
+          if (!project && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(repositoryId)) {
+            return {
+              content: [{ type: "text", text: "When repositoryId is a repository name, project is required. Provide the project name or ID, or use the repository GUID." }],
+              isError: true,
+            };
+          }
 
+          const connection = await connectionProvider();
+          const gitApi = await connection.getGitApi();
           const pullRequest = await gitApi.getPullRequest(repositoryId, pullRequestId, project, undefined, undefined, undefined, undefined, includeWorkItemRefs);
           let enhancedResponse: Record<string, unknown> = { ...pullRequest };
 
@@ -320,13 +376,13 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
               if (iterations?.length) {
                 const latestIteration = iterations[iterations.length - 1];
                 if (latestIteration.id != null) {
-                  const changes = await gitApi.getPullRequestIterationChanges(repositoryId, pullRequestId, latestIteration.id, project);
+                  const changes = await gitApi.getPullRequestIterationChanges(repositoryId, pullRequestId, latestIteration.id, project, top, skip);
                   enhancedResponse = {
                     ...enhancedResponse,
                     changedFilesSummary: {
                       changeEntries: changes?.changeEntries ?? [],
                       fileCount: changes?.changeEntries?.length ?? 0,
-                      firstComparingIteration: Math.max(0, latestIteration.id - 1),
+                      firstComparingIteration: 0,
                       secondComparingIteration: latestIteration.id,
                       nextSkip: changes?.nextSkip,
                       nextTop: changes?.nextTop,
@@ -346,6 +402,9 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
 
           return createExternalContentResponse(enhancedResponse, "pull request");
         }
+
+        const connection = await connectionProvider();
+        const gitApi = await connection.getGitApi();
 
         if (action === "list") {
           if (!repositoryId && !project) {
@@ -426,9 +485,10 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       }
     }
   );
+  repoPullRequestTool.update({ title: "Get pull requests" });
 
   // --- repo_pull_request_org -------------------------------------------------
-  server.tool(
+  const repoPullRequestOrgTool = server.tool(
     REPO_TOOLS.repo_pull_request_org,
     "List active pull requests across all projects and repositories in the organization for the authenticated user. Use this tool for organization-wide requests such as 'my pull requests' or 'pull requests awaiting my review'. For a specific project, repository, or pull request ID, use repo_pull_request.",
     {
@@ -470,9 +530,10 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       }
     }
   );
+  repoPullRequestOrgTool.update({ title: "List my pull requests across the organization" });
 
   // --- repo_pull_request_thread ----------------------------------------------
-  server.tool(
+  const repoPullRequestThreadTool = server.tool(
     REPO_TOOLS.repo_pull_request_thread,
     "Retrieve pull request thread and comment data. Use the action parameter to specify the operation.",
     {
@@ -551,9 +612,10 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       }
     }
   );
+  repoPullRequestThreadTool.update({ title: "Get pull request threads and comments" });
 
   // --- repo_branch -----------------------------------------------------------
-  server.tool(
+  const repoBranchTool = server.tool(
     REPO_TOOLS.repo_branch,
     "Retrieve branch data for a repository. Use the action parameter to specify the operation.",
     {
@@ -602,11 +664,12 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       }
     }
   );
+  repoBranchTool.update({ title: "Get repository branches" });
 
   // --- repo_file -------------------------------------------------------------
   const fileVersionTypeStrings = getEnumKeys(GitVersionType);
 
-  server.tool(
+  const repoFileTool = server.tool(
     REPO_TOOLS.repo_file,
     "Retrieve file data from a repository. Use the action parameter to specify the operation.",
     {
@@ -620,8 +683,7 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       versionType: z
         .enum(fileVersionTypeStrings as [string, ...string[]])
         .optional()
-        .default("Commit")
-        .describe("How to interpret the version parameter. Used for get_content. Defaults to 'Commit'."),
+        .describe("How to interpret the version parameter. Defaults to 'Commit' for get_content and 'Branch' for list_directory."),
       recursive: z.boolean().optional().default(false).describe("Whether to list items recursively. Used for list_directory. Defaults to false."),
       recursionDepth: z.coerce.number().min(1).optional().default(1).describe("Maximum depth for recursive listing. Used for list_directory when recursive is true. Defaults to 1."),
     },
@@ -633,7 +695,7 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
         if (action === "get_content") {
           if (!path) return { content: [{ type: "text", text: "path is required for get_content" }], isError: true };
 
-          const versionDescriptor: GitVersionDescriptor | undefined = version ? { version, versionType: GitVersionType[versionType as keyof typeof GitVersionType] } : undefined;
+          const versionDescriptor = buildVersionDescriptor(version, versionType ?? "Commit");
 
           const stream = await gitApi.getItemText(repositoryId, path, project, undefined, undefined, undefined, undefined, false, versionDescriptor, true);
           const content = await streamToString(stream);
@@ -647,7 +709,7 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
         }
 
         if (action === "list_directory") {
-          const versionDescriptor = buildVersionDescriptor(version, versionType === "Commit" ? "Branch" : versionType);
+          const versionDescriptor = buildVersionDescriptor(version, versionType);
           const clampedDepth = Math.min(Math.max(recursionDepth || 1, 1), 10);
           const recursionType = recursive ? VersionControlRecursionType.Full : VersionControlRecursionType.OneLevel;
 
@@ -694,18 +756,99 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       }
     }
   );
+  repoFileTool.update({ title: "Get repository files and directories" });
+
+  // --- repo_file_write -------------------------------------------------------
+  const repoFileWriteTool = server.tool(
+    REPO_TOOLS.repo_file_write,
+    "Create or update a text file in an existing repository branch and commit the change.",
+    {
+      action: z.enum(["create", "update"]).describe("Whether to create a new file or update an existing file."),
+      repositoryId: z.string().describe("The ID or name of the repository."),
+      project: z.string().optional().describe("Project ID or project name. Required when repositoryId is a name."),
+      branchName: z.string().min(1).describe("The name of the existing branch to update, without the 'refs/heads/' prefix."),
+      path: z.string().min(1).describe("The absolute repository path of the file, for example '/src/example.ts'."),
+      content: z.string().describe("The complete UTF-8 text content to write to the file."),
+      commitMessage: z.string().min(1).describe("The commit message for the file change."),
+      expectedOldObjectId: z
+        .string()
+        .optional()
+        .describe("The expected current commit ID of the branch. When provided, the push fails if the branch has moved. If omitted, the current branch head is retrieved before pushing."),
+    },
+    async ({ action, repositoryId, project, branchName, path, content, commitMessage, expectedOldObjectId }) => {
+      try {
+        const connection = await connectionProvider();
+        const gitApi = await connection.getGitApi();
+        const refName = `refs/heads/${branchName}`;
+        const refs = await gitApi.getRefs(repositoryId, project, "heads/", false, false, undefined, false, undefined, branchName);
+        const branch = refs.find((ref) => ref.name === refName);
+
+        if (!branch?.objectId) {
+          return { content: [{ type: "text", text: `Error: Branch '${branchName}' not found in repository ${repositoryId}` }], isError: true };
+        }
+
+        if (expectedOldObjectId && expectedOldObjectId !== branch.objectId) {
+          return { content: [{ type: "text", text: `Error: Branch '${branchName}' has moved from expected commit ${expectedOldObjectId}` }], isError: true };
+        }
+
+        const oldObjectId = branch.objectId;
+        const filePath = path.startsWith("/") ? path : `/${path}`;
+        const push = await gitApi.createPush(
+          {
+            refUpdates: [{ name: refName, oldObjectId }],
+            commits: [
+              {
+                comment: commitMessage,
+                changes: [
+                  {
+                    changeType: action === "create" ? VersionControlChangeType.Add : VersionControlChangeType.Edit,
+                    item: { path: filePath },
+                    newContent: { content, contentType: ItemContentType.RawText },
+                  },
+                ],
+              },
+            ],
+          },
+          repositoryId,
+          project
+        );
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ pushId: push.pushId, commitId: push.commits?.[0]?.commitId, branchName, path: filePath }, null, 2),
+            },
+          ],
+        };
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
+        return { content: [{ type: "text", text: `Error writing repository file: ${errorMessage}` }], isError: true };
+      }
+    }
+  );
+  repoFileWriteTool.update({ title: "Create or update repository file" });
 
   // --- repo_search_commits ---------------------------------------------------
-  server.tool(
+  const historyModes = {
+    simplifiedHistory: GitHistoryMode.SimplifiedHistory,
+    firstParent: GitHistoryMode.FirstParent,
+    fullHistory: GitHistoryMode.FullHistory,
+    fullHistorySimplifyMerges: GitHistoryMode.FullHistorySimplifyMerges,
+  };
+  const repoSearchCommitsTool = server.tool(
     REPO_TOOLS.repo_search_commits,
-    "Search commits with filtering by text, author, date range, and more.",
+    "Search commit messages, or list commits that changed a file or folder by specifying itemPath.",
     {
-      searchText: z.string().describe("Keywords to search for in commit messages"),
+      searchText: z.string().optional().describe("Keywords to search for in commit messages. Required unless itemPath is provided."),
+      itemPath: z.string().min(1).optional().describe("Repository-relative file or folder path. Requires a single repository and cannot be combined with searchText, orderBy, or includeFacets."),
+      historyMode: z.enum(["simplifiedHistory", "firstParent", "fullHistory", "fullHistorySimplifyMerges"]).optional().describe("Git history mode for itemPath. Defaults to simplifiedHistory."),
+      includeWorkItems: z.boolean().optional().describe("Include work items linked to each commit. Used with itemPath."),
       project: z
         .union([z.string().transform(/* istanbul ignore next */ (value) => [value]), z.array(z.string())])
         .optional()
-        .describe("The names of the projects to search within. If omitted, searches across all projects in the organization."),
-      repository: z.array(z.string()).optional().describe("The names of the repositories to search within."),
+        .describe("The names of the projects to search within. For itemPath, specify one project when using a repository name."),
+      repository: z.array(z.string()).optional().describe("The names of the repositories to search within. For itemPath, provide one repository name or ID."),
       branch: z.array(z.string()).optional().describe("The names of the repository branches to search within."),
       author: z.array(z.string()).optional().describe("The names of the commit authors to search for. Only full display names are supported."),
       commitStartDate: z.string().optional().describe("Filter commits from this date (format: 'YYYY-MM-DD' or 'YYYY-MM-DDTHH:MM:SS')"),
@@ -715,7 +858,39 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       skip: z.coerce.number().default(0).describe("Number of results to skip"),
       top: z.coerce.number().default(10).describe("Maximum number of results to return"),
     },
-    async ({ searchText, project, repository, branch, author, commitStartDate, commitEndDate, orderBy, includeFacets, skip, top }) => {
+    async ({ searchText, itemPath, historyMode, includeWorkItems, project, repository, branch, author, commitStartDate, commitEndDate, orderBy, includeFacets, skip, top }) => {
+      if (itemPath !== undefined) {
+        if (repository?.length !== 1 || !repository[0] || (project?.length ?? 0) > 1 || (branch?.length ?? 0) > 1 || (author?.length ?? 0) > 1) {
+          return { content: [{ type: "text", text: "itemPath requires one repository (name or ID) and accepts at most one project, branch, and author." }], isError: true };
+        }
+        if (searchText !== undefined || orderBy !== undefined || includeFacets) {
+          return { content: [{ type: "text", text: "itemPath cannot be combined with searchText, orderBy, or includeFacets: true." }], isError: true };
+        }
+
+        const connection = await connectionProvider();
+        const gitApi = await connection.getGitApi();
+        const results = await gitApi.getCommits(
+          repository[0],
+          {
+            itemPath,
+            historyMode: historyMode === undefined ? undefined : historyModes[historyMode],
+            includeWorkItems,
+            itemVersion: buildVersionDescriptor(branch?.[0]),
+            author: author?.[0],
+            fromDate: commitStartDate,
+            toDate: commitEndDate,
+          },
+          project?.[0],
+          skip,
+          top
+        );
+        return { content: [{ type: "text", text: JSON.stringify({ count: results.length, results }, null, 2) }] };
+      }
+
+      if (searchText === undefined || historyMode !== undefined || includeWorkItems !== undefined) {
+        return { content: [{ type: "text", text: "Provide searchText for commit message search. historyMode and includeWorkItems require itemPath." }], isError: true };
+      }
+
       const accessToken = await tokenProvider();
       const url = `https://almsearch.dev.azure.com/${orgName}/_apis/search/commitSearchResults?api-version=${apiVersion}`;
 
@@ -753,25 +928,26 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       return { content: [{ type: "text", text: result }] };
     }
   );
+  repoSearchCommitsTool.update({ title: "Search commits" });
 
   // --- repo_pull_request_write -----------------------------------------------
-  server.tool(
+  const repoPullRequestWriteTool = server.tool(
     REPO_TOOLS.repo_pull_request_write,
     "Write operations for pull requests. Use the action parameter to specify the operation.",
     {
       action: z
-        .enum(["create", "update", "update_reviewers", "vote"])
+        .enum(["create", "update", "update_reviewers", "vote", "complete"])
         .describe(
-          "The action to perform. Options: create (create a pull request), update (update a pull request, including setting autocomplete), update_reviewers (add or remove pull request reviewers), vote (cast a vote on a pull request)."
+          "The action to perform. Options: create (create a pull request), update (update a pull request, including setting autocomplete), update_reviewers (add or remove pull request reviewers), vote (cast a vote on a pull request), complete (complete a pull request only if the source commit matches lastMergeSourceCommit)."
         ),
       repositoryId: z.string().optional().describe("The ID or name of the repository. Required for all actions. When using a name instead of a GUID, project must also be provided."),
-      pullRequestId: z.coerce.number().min(1).optional().describe("The ID of the pull request. Required for update, update_reviewers, and vote."),
+      pullRequestId: z.coerce.number().min(1).optional().describe("The ID of the pull request. Required for update, update_reviewers, vote, and complete."),
       project: z.string().optional().describe("Project ID or project name. Required when repositoryId is a name instead of a GUID."),
       sourceRefName: z.string().optional().describe("The source branch name (e.g., 'refs/heads/feature-branch'). Required for create."),
       targetRefName: z.string().optional().describe("The target branch name (e.g., 'refs/heads/main'). Required for create. Optional for update."),
       title: z.string().optional().describe("The title of the pull request. Required for create. Optional for update."),
       description: z.string().max(4000).optional().describe("The description of the pull request. Max 4000 characters. Used for create and update."),
-      isDraft: z.boolean().optional().default(false).describe("Whether the pull request is a draft. Used for create and update."),
+      isDraft: z.boolean().optional().describe("Whether the pull request is a draft. Defaults to false for create. When omitted during update, the existing draft state is preserved."),
       workItems: z.string().optional().describe("Work item IDs to associate, space-separated. Used for create."),
       forkSourceRepositoryId: z.string().optional().describe("The ID of the fork repository. Used for create."),
       labels: z.array(z.string()).optional().describe("Array of label names. Used for create and update."),
@@ -780,15 +956,16 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       mergeStrategy: z
         .enum(getEnumKeys(GitPullRequestMergeStrategy) as [string, ...string[]])
         .optional()
-        .describe("The merge strategy for autocomplete. Used for update."),
-      mergeCommitMessage: z.string().optional().describe("Commit message for autocomplete. Used for update."),
-      deleteSourceBranch: z.boolean().optional().default(false).describe("Delete source branch on autocomplete. Used for update."),
-      transitionWorkItems: z.boolean().optional().default(true).describe("Transition work items on autocomplete. Used for update."),
+        .describe("The merge strategy. Used for update (autocomplete) and complete."),
+      mergeCommitMessage: z.string().optional().describe("Commit message. Used for update (autocomplete) and complete."),
+      deleteSourceBranch: z.boolean().optional().default(false).describe("Delete source branch after merge. Used for update (autocomplete) and complete."),
+      transitionWorkItems: z.boolean().optional().default(true).describe("Transition work items after merge. Used for update (autocomplete) and complete."),
       bypassPolicy: z.boolean().optional().default(false).describe("Explicitly bypass branch policies on autocomplete. Used for update and requires bypassReason when true."),
       bypassReason: z.string().optional().describe("Reason for bypassing branch policies. Used for update only when bypassPolicy is true."),
       reviewerIds: z.array(z.string()).optional().describe("List of reviewer IDs. Required for update_reviewers."),
       reviewerAction: z.enum(["add", "remove"]).optional().describe("Whether to add or remove reviewers. Required for update_reviewers."),
       vote: z.enum(["Approved", "ApprovedWithSuggestions", "NoVote", "WaitingForAuthor", "Rejected"]).optional().describe("The vote to cast. Required for vote."),
+      lastMergeSourceCommit: z.string().min(1).optional().describe("Expected source branch commit ID. Required for complete."),
     },
     async ({
       action,
@@ -814,6 +991,7 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       reviewerIds,
       reviewerAction,
       vote,
+      lastMergeSourceCommit,
     }) => {
       try {
         const connection = await connectionProvider();
@@ -834,7 +1012,7 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
           const labelDefinitions: WebApiTagDefinition[] | undefined = labels ? labels.map((label) => ({ name: label })) : undefined;
 
           let pullRequest = await gitApi.createPullRequest(
-            { sourceRefName, targetRefName, title, description, isDraft, workItemRefs, forkSource, labels: labelDefinitions, supportsIterations: true },
+            { sourceRefName, targetRefName, title, description, isDraft: isDraft ?? false, workItemRefs, forkSource, labels: labelDefinitions, supportsIterations: true },
             repositoryId,
             project
           );
@@ -924,6 +1102,36 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
           return { content: [{ type: "text", text: JSON.stringify(trimmedUpdatedPullRequest, null, 2) }] };
         }
 
+        if (action === "complete") {
+          if (!repositoryId) return { content: [{ type: "text", text: "repositoryId is required for complete" }], isError: true };
+          if (!pullRequestId) return { content: [{ type: "text", text: "pullRequestId is required for complete" }], isError: true };
+          if (!lastMergeSourceCommit) return { content: [{ type: "text", text: "lastMergeSourceCommit is required for complete" }], isError: true };
+
+          const completionOptions: GitPullRequestCompletionOptions = {
+            deleteSourceBranch: deleteSourceBranch === true,
+            transitionWorkItems: transitionWorkItems !== false,
+          };
+          if (mergeStrategy) completionOptions.mergeStrategy = GitPullRequestMergeStrategy[mergeStrategy as keyof typeof GitPullRequestMergeStrategy];
+          if (mergeCommitMessage) completionOptions.mergeCommitMessage = mergeCommitMessage;
+
+          const completedPullRequest = await gitApi.updatePullRequest(
+            {
+              status: PullRequestStatus.Completed.valueOf(),
+              lastMergeSourceCommit: { commitId: lastMergeSourceCommit },
+              completionOptions,
+            },
+            repositoryId,
+            pullRequestId,
+            project
+          );
+
+          const trimmedCompletedPullRequest = trimPullRequest(completedPullRequest, true);
+          if (!trimmedCompletedPullRequest) {
+            return { content: [{ type: "text", text: "Pull request completion returned no data." }] };
+          }
+          return { content: [{ type: "text", text: JSON.stringify(trimmedCompletedPullRequest, null, 2) }] };
+        }
+
         if (action === "update_reviewers") {
           if (!repositoryId) return { content: [{ type: "text", text: "repositoryId is required for update_reviewers" }], isError: true };
           if (!pullRequestId) return { content: [{ type: "text", text: "pullRequestId is required for update_reviewers" }], isError: true };
@@ -997,9 +1205,10 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       }
     }
   );
+  repoPullRequestWriteTool.update({ title: "Manage pull requests" });
 
   // --- repo_pull_request_thread_write ----------------------------------------
-  server.tool(
+  const repoPullRequestThreadWriteTool = server.tool(
     REPO_TOOLS.repo_pull_request_thread_write,
     "Write operations for pull request comment threads. Use the action parameter to specify the operation.",
     {
@@ -1013,18 +1222,18 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       project: z.string().optional().describe("Project ID or project name. Required when repositoryId is a name instead of a GUID."),
       threadId: z.coerce.number().min(1).optional().describe("The ID of the thread. Required for reply, update, and update_status."),
       commentId: z.coerce.number().min(1).optional().describe("The ID of the comment to update. Required for update."),
+      parentCommentId: z.coerce.number().int().min(1).optional().describe("The ID of the parent comment. Used for reply; defaults to 1."),
       content: z.string().optional().describe("The content of the comment. Required for create, reply, and update."),
       status: z
         .enum(getEnumKeys(CommentThreadStatus) as [string, ...string[]])
         .optional()
-        .default(CommentThreadStatus[CommentThreadStatus.Active])
-        .describe("The thread status. Used for create (defaults to 'Active') and required for update_status."),
+        .describe("The thread status. Used for create (defaults to 'Active'), optionally for reply, and required for update_status."),
       filePath: z.string().optional().describe("The file path for the comment thread. Used for create."),
       fullResponse: z.boolean().optional().default(false).describe("Return full JSON response. Used for reply and update."),
       rightFileStartLine: z.coerce.number().min(1).optional().describe("Start line in the right file. Used for create."),
       rightFileStartOffset: z.number().optional().describe("Start character offset in the right file. Used for create."),
-      rightFileEndLine: z.number().optional().describe("End line in the right file. Used for create."),
-      rightFileEndOffset: z.number().optional().describe("End character offset in the right file. Used for create."),
+      rightFileEndLine: z.number().optional().describe("End line in the right file. Used for create. Must be supplied together with rightFileEndOffset."),
+      rightFileEndOffset: z.number().optional().describe("End character offset in the right file. Used for create. Must be supplied together with rightFileEndLine."),
       changeTrackingId: z.coerce.number().int().min(1).optional().describe("The file change tracking ID from the pull request iteration changes. Used for create."),
       firstComparingIteration: z.coerce.number().int().min(0).optional().describe("The iteration on the left side of the diff. Used for create."),
       secondComparingIteration: z.coerce.number().int().min(1).optional().describe("The iteration on the right side of the diff. Used for create."),
@@ -1036,6 +1245,7 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       project,
       threadId,
       commentId,
+      parentCommentId,
       content,
       status,
       filePath,
@@ -1110,13 +1320,9 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
             changeTrackingId !== undefined && firstComparingIteration !== undefined && secondComparingIteration !== undefined
               ? { changeTrackingId, iterationContext: { firstComparingIteration, secondComparingIteration } }
               : undefined;
+          const threadStatus = status === undefined ? CommentThreadStatus.Active : CommentThreadStatus[status as keyof typeof CommentThreadStatus];
 
-          const thread = await gitApi.createThread(
-            { comments: [{ content, commentType: 1 }], threadContext, pullRequestThreadContext, status: CommentThreadStatus[status as keyof typeof CommentThreadStatus] },
-            repositoryId,
-            pullRequestId,
-            project
-          );
+          const thread = await gitApi.createThread({ comments: [{ content, commentType: 1 }], threadContext, pullRequestThreadContext, status: threadStatus }, repositoryId, pullRequestId, project);
 
           return { content: [{ type: "text", text: JSON.stringify(trimPullRequestThread(thread), null, 2) }] };
         }
@@ -1125,15 +1331,70 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
           if (!threadId) return { content: [{ type: "text", text: "threadId is required for reply" }], isError: true };
           if (!content) return { content: [{ type: "text", text: "content is required for reply" }], isError: true };
 
-          const comment = await gitApi.createComment({ content, commentType: 1 }, repositoryId, pullRequestId, threadId, project);
+          const comment = await gitApi.createComment({ content, commentType: 1, parentCommentId: parentCommentId ?? 1 }, repositoryId, pullRequestId, threadId, project);
 
           if (!comment) {
             return { content: [{ type: "text", text: `Error: Failed to add comment to thread ${threadId}. The comment was not created successfully.` }], isError: true };
           }
 
+          if (status !== undefined) {
+            let statusUpdateError: string | undefined;
+            let resultingThreadStatus: CommentThreadStatus | undefined;
+            try {
+              const thread = await gitApi.updateThread({ status: CommentThreadStatus[status as keyof typeof CommentThreadStatus] }, repositoryId, pullRequestId, threadId, project);
+              if (!thread) {
+                statusUpdateError = `Thread ${threadId} was not updated successfully.`;
+              } else {
+                resultingThreadStatus = thread.status;
+              }
+            } catch (error) {
+              statusUpdateError = error instanceof Error ? error.message : "Unknown error occurred";
+            }
+
+            if (statusUpdateError !== undefined) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify(
+                      {
+                        message: `Comment ${comment.id} was posted successfully, but the thread status update failed. Do not retry the reply.`,
+                        comment: trimComment(comment),
+                        statusUpdate: {
+                          succeeded: false,
+                          requestedStatus: status,
+                          error: statusUpdateError,
+                        },
+                      },
+                      null,
+                      2
+                    ),
+                  },
+                ],
+                isError: true,
+              };
+            }
+
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify(
+                    {
+                      comment: trimComment(comment),
+                      status: resultingThreadStatus,
+                    },
+                    null,
+                    2
+                  ),
+                },
+              ],
+            };
+          }
+
           if (fullResponse) return { content: [{ type: "text", text: JSON.stringify(comment, null, 2) }] };
 
-          return { content: [{ type: "text", text: `Comment successfully added to thread ${threadId}.` }] };
+          return { content: [{ type: "text", text: JSON.stringify(trimComment(comment), null, 2) }] };
         }
 
         if (action === "update") {
@@ -1176,9 +1437,10 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       }
     }
   );
+  repoPullRequestThreadWriteTool.update({ title: "Manage pull request threads and comments" });
 
   // --- repo_create_branch ----------------------------------------------------
-  server.tool(
+  const repoCreateBranchTool = server.tool(
     REPO_TOOLS.repo_create_branch,
     "Create a new branch in the repository.",
     {
@@ -1235,6 +1497,7 @@ function configureRepoTools(server: McpServer, tokenProvider: () => Promise<stri
       }
     }
   );
+  repoCreateBranchTool.update({ title: "Create repository branch" });
 }
 
 export { REPO_TOOLS, configureRepoTools };

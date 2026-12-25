@@ -14,7 +14,7 @@ const WIKI_TOOLS = {
 };
 
 function configureWikiTools(server: McpServer, tokenProvider: () => Promise<string>, connectionProvider: () => Promise<WebApi>, userAgentProvider: () => string) {
-  server.tool(
+  const wikiTool = server.tool(
     WIKI_TOOLS.wiki,
     "Retrieve wiki data for an organization or project. Use the action parameter to specify the operation.",
     {
@@ -221,7 +221,7 @@ function configureWikiTools(server: McpServer, tokenProvider: () => Promise<stri
             }
           }
 
-          if (!pageContent) {
+          if (pageContent === undefined) {
             if (!resolvedPath) {
               resolvedPath = "/";
             }
@@ -266,8 +266,9 @@ function configureWikiTools(server: McpServer, tokenProvider: () => Promise<stri
       }
     }
   );
+  wikiTool.update({ title: "Get wikis and pages" });
 
-  server.tool(
+  const wikiUpsertPageTool = server.tool(
     WIKI_TOOLS.wiki_upsert_page,
     "Create or update a wiki page with content.",
     {
@@ -383,6 +384,7 @@ function configureWikiTools(server: McpServer, tokenProvider: () => Promise<stri
       }
     }
   );
+  wikiUpsertPageTool.update({ title: "Create or update wiki page" });
 }
 
 function streamToString(stream: NodeJS.ReadableStream): Promise<string> {
@@ -410,18 +412,19 @@ function parseWikiUrl(url: string): { project: string; wikiIdentifier: string; p
     if (idx < 1 || segments[idx + 1] !== "wikis") {
       return { error: "URL does not match expected wiki pattern (missing /_wiki/wikis/ segment)." };
     }
-    const project = segments[idx - 1];
-    const wikiIdentifier = segments[idx + 2];
-    if (!project || !wikiIdentifier) {
+    const encodedProject = segments[idx - 1];
+    const encodedWikiIdentifier = segments[idx + 2];
+    if (!encodedProject || !encodedWikiIdentifier) {
       return { error: "Could not extract project or wikiIdentifier from URL." };
     }
+    const project = decodeURIComponent(encodedProject);
+    const wikiIdentifier = decodeURIComponent(encodedWikiIdentifier);
 
     // Query form with pagePath
     const pagePathParam = u.searchParams.get("pagePath");
     if (pagePathParam) {
-      let decoded = decodeURIComponent(pagePathParam);
-      if (!decoded.startsWith("/")) decoded = "/" + decoded;
-      return { project, wikiIdentifier, pagePath: decoded };
+      const pagePath = pagePathParam.startsWith("/") ? pagePathParam : `/${pagePathParam}`;
+      return { project, wikiIdentifier, pagePath };
     }
 
     // Path ID form: .../wikis/{wikiIdentifier}/{pageId}/...

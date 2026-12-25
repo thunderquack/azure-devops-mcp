@@ -14,7 +14,7 @@ const WORK_TOOLS = {
 };
 
 function configureWorkTools(server: McpServer, _: () => Promise<string>, connectionProvider: () => Promise<WebApi>) {
-  server.tool(
+  const workTool = server.tool(
     WORK_TOOLS.work,
     "Retrieve work-related data for a project or team. Use the action parameter to specify the operation.",
     {
@@ -244,8 +244,9 @@ function configureWorkTools(server: McpServer, _: () => Promise<string>, connect
       }
     }
   );
+  workTool.update({ title: "Get iterations, team settings, and capacity" });
 
-  server.tool(
+  const workIterationWriteTool = server.tool(
     WORK_TOOLS.work_iteration_write,
     "Create or assign iterations in an Azure DevOps project. Use the action parameter to specify the operation.",
     {
@@ -345,8 +346,9 @@ function configureWorkTools(server: McpServer, _: () => Promise<string>, connect
       }
     }
   );
+  workIterationWriteTool.update({ title: "Create or assign iterations" });
 
-  server.tool(
+  const workCapacityWriteTool = server.tool(
     WORK_TOOLS.work_capacity_write,
     "Update the team capacity of a team member for a specific iteration in a project.",
     {
@@ -371,7 +373,7 @@ function configureWorkTools(server: McpServer, _: () => Promise<string>, connect
           })
         )
         .optional()
-        .describe("Array of days off for the team member, each with a start and end date in ISO format."),
+        .describe("Days off for the team member (ISO start/end dates). Replaces existing days off; omitted updates preserve them."),
     },
     async ({ project, team, teamMemberId, iterationId, activities, daysOff }) => {
       try {
@@ -390,11 +392,14 @@ function configureWorkTools(server: McpServer, _: () => Promise<string>, connect
             name: a.name,
             capacityPerDay: a.capacityPerDay,
           })),
-          daysOff: (daysOff || []).map((d) => ({
+        };
+
+        if (daysOff !== undefined) {
+          capacityPatch.daysOff = daysOff.map((d) => ({
             start: new Date(d.start),
             end: new Date(d.end),
-          })),
-        };
+          }));
+        }
 
         const updatedCapacity = await workApi.updateCapacityWithIdentityRef(capacityPatch, teamContext, iterationId, teamMemberId);
 
@@ -427,6 +432,7 @@ function configureWorkTools(server: McpServer, _: () => Promise<string>, connect
       }
     }
   );
+  workCapacityWriteTool.update({ title: "Update team capacity" });
 }
 
 export { WORK_TOOLS, configureWorkTools };
